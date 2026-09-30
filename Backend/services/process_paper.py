@@ -43,11 +43,13 @@ async def process_single_paper(paper_data: dict):
 
     if parsed_text:
         print(f"Extracting entities for {paper_id}...")
+        extracted = False
         try:
             entities = await asyncio.wait_for(
                 extract_entities(parsed_text),
                 timeout=settings.PAPER_EXTRACTION_TIMEOUT_SECONDS,
             )
+            extracted = True
         except TimeoutError:
             print(f"{paper_id} entity extraction timed out.")
             entities = {"models": [], "datasets": []}
@@ -55,10 +57,10 @@ async def process_single_paper(paper_data: dict):
             print(f"{paper_id} entity extraction failed: {exc}")
             entities = {"models": [], "datasets": []}
 
-        # 3. Save to DB
+        # 3. Save to DB (a failed extraction is flagged so a later search retries it)
         try:
             await asyncio.wait_for(
-                save_graph_to_db(paper_id, entities, paper_metadata=paper_data),
+                save_graph_to_db(paper_id, entities, paper_metadata=paper_data, entities_extracted=extracted),
                 timeout=settings.PAPER_DB_TIMEOUT_SECONDS,
             )
             print(f"Saved {paper_id} to Neo4j!")

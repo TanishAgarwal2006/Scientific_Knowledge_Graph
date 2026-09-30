@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { NODE_CONFIG, NodeIcon } from './Legend';
+import { NodeIcon } from './Legend';
+import { NODE_CONFIG } from './graphConfig';
 
 const NODE_TYPES = [
   { key: 'paper',   label: 'Papers' },
@@ -15,11 +16,29 @@ const EDGE_TOGGLES = [
   { key: 'showAuthorEdges',  color: '#fb923c', label: 'Written By',   dashed: true  },
 ];
 
+// Makes a clickable div keyboard-operable (Tab to focus, Enter/Space to toggle)
+// and announces its on/off state to screen readers.
+function toggleProps(role, checked, onToggle) {
+  return {
+    role,
+    tabIndex: 0,
+    'aria-checked': checked,
+    onClick: onToggle,
+    onKeyDown: (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        onToggle();
+      }
+    },
+  };
+}
+
 function CollapsibleSection({ title, children, defaultOpen = true }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
     <div style={{ marginBottom: 4 }}>
       <button
+        aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
         style={{
           width: '100%', background: 'none', border: 'none', cursor: 'pointer',
@@ -38,7 +57,7 @@ function CollapsibleSection({ title, children, defaultOpen = true }) {
   );
 }
 
-export default function SidebarFilters({ filters, onFiltersChange, graphData, darkMode }) {
+export default function SidebarFilters({ filters, onFiltersChange, graphData }) {
   const set = (key, val) => onFiltersChange({ ...filters, [key]: val });
 
   const papers   = graphData.nodes.filter((n) => n.type === 'paper');
@@ -123,7 +142,7 @@ export default function SidebarFilters({ filters, onFiltersChange, graphData, da
             <div
               key={key}
               className={`toggle-row${active ? ' active' : ''}`}
-              onClick={() => set(key, !active)}
+              {...toggleProps('switch', active, () => set(key, !active))}
               style={{
                 background: active ? cfg.color + '12' : 'var(--bg-elevated)',
                 borderColor: active ? cfg.color + '50' : 'var(--border-default)',
@@ -245,7 +264,7 @@ export default function SidebarFilters({ filters, onFiltersChange, graphData, da
         {EDGE_TOGGLES.map(({ key, color, label, dashed }) => {
           const active = filters[key] !== false;
           return (
-            <div key={key} onClick={() => set(key, !active)}
+            <div key={key} {...toggleProps('switch', active, () => set(key, !active))}
               style={{
                 display: 'flex', alignItems: 'center', gap: 8, marginBottom: 7,
                 cursor: 'pointer', opacity: active ? 1 : 0.28, transition: 'opacity 0.15s',
@@ -271,7 +290,7 @@ export default function SidebarFilters({ filters, onFiltersChange, graphData, da
             {allVenues.map((venue) => {
               const selected = selectedVenues.has(venue);
               return (
-                <div key={venue} onClick={() => toggleSet('venues', venue, selectedVenues)}
+                <div key={venue} {...toggleProps('checkbox', selected, () => toggleSet('venues', venue, selectedVenues))}
                   style={{
                     display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer',
                     padding: '4px 7px', borderRadius: 6,
@@ -343,7 +362,7 @@ export default function SidebarFilters({ filters, onFiltersChange, graphData, da
             {allAuthors.slice(0, 20).map((author) => {
               const selected = selectedAuthors.has(author);
               return (
-                <div key={author} onClick={() => toggleSet('authors', author, selectedAuthors)}
+                <div key={author} {...toggleProps('checkbox', selected, () => toggleSet('authors', author, selectedAuthors))}
                   style={{
                     display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer',
                     padding: '4px 7px', borderRadius: 6,

@@ -9,7 +9,7 @@ const FEATURES = [
   {
     icon: '⌕',
     title: 'Multi-Source Paper Intake',
-    desc: 'Use a graph-ready schema for literature records from arXiv, OpenAlex, CORE, and Semantic Scholar, with source metadata kept consistent across the UI.',
+    desc: 'Live search pulls papers from arXiv; the graph schema also fits richer Semantic Scholar-style metadata (citations, venues, TL;DRs), as shown in the demo graph.',
   },
   {
     icon: '⚙',
@@ -34,7 +34,7 @@ const FEATURES = [
 ];
 
 const HOW_IT_WORKS = [
-  { step: '01', title: 'Start With Literature', desc: 'Search a topic or load paper metadata from supported research sources such as arXiv, OpenAlex, CORE, and Semantic Scholar.' },
+  { step: '01', title: 'Start With Literature', desc: 'Describe a topic in plain language. Gemini turns it into an arXiv query and the top matching preprints are fetched.' },
   { step: '02', title: 'Normalize Paper Metadata', desc: 'Titles, authors, venues, years, abstracts, open-access links, citations, and source identifiers are shaped into one frontend schema.' },
   { step: '03', title: 'Extract Full-Text Signals', desc: 'When arXiv full text is available, ar5iv HTML is parsed and sent through GenAI to identify models, datasets, and experiment context.' },
   { step: '04', title: 'Build the Knowledge Graph', desc: 'Papers, authors, models, and datasets are stored in Neo4j with relationships such as uses_model, uses_dataset, cites, and written_by.' },
@@ -45,7 +45,7 @@ const TECH_STACK = [
   { name: 'React + D3.js', desc: 'Force-directed graph with zoom, drag, hover tooltips, and glow effects', color: '#5b9df9' },
   { name: 'FastAPI',       desc: 'Async Python backend with concurrent paper processing', color: '#10b981' },
   { name: 'Neo4j AuraDB',  desc: 'Graph database storing papers, models, datasets, and relationships', color: '#fb923c' },
-  { name: 'OpenAlex + CORE + arXiv + Semantic Scholar', desc: 'Compatible metadata sources for papers, authors, identifiers, links, and citation context', color: '#f59e0b' },
+  { name: 'Semantic Scholar-style schema', desc: 'One metadata shape for papers, authors, identifiers, links, and citation context across the UI', color: '#f59e0b' },
   { name: 'Google GenAI',  desc: 'Gemma extracts structured model and dataset entities from paper text', color: '#22d3ee' },
   { name: 'ar5iv / arXiv', desc: 'Live arXiv search and HTML full-text extraction for processable preprints', color: '#a3e635' },
 ];
@@ -296,7 +296,7 @@ export default function Landing({ darkMode }) {
 
         <footer style={{ marginTop: 64, paddingTop: 32, borderTop: '1px solid var(--border-subtle)', textAlign: 'center' }}>
           <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: 0 }}>
-            Scientific Literature Knowledge Graph · Compatible with OpenAlex, CORE, arXiv, Semantic Scholar, Neo4j, and GenAI extraction
+            Scientific Literature Knowledge Graph · arXiv search, ar5iv full text, GenAI extraction, and Neo4j
           </p>
         </footer>
       </div>

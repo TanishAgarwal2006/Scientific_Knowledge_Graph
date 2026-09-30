@@ -7,6 +7,9 @@ from neo4j import AsyncGraphDatabase
 from core.config import settings
 
 logger = logging.getLogger(__name__)
+# Neo4j reports "label/property does not exist" notices while the database is still
+# empty; they are harmless and flood the log, so only show real errors.
+logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
 
 
 class Neo4jConnection:
@@ -27,9 +30,13 @@ class Neo4jConnection:
             self.driver = AsyncGraphDatabase.driver(uri, auth=auth)
 
             await self.driver.verify_connectivity()
-            print("Successfully connected to Neo4j AuraDB!")
+            print("Successfully connected to Neo4j!")
         except Exception as e:
             print(f"Failed to connect to Neo4j: {e}")
+
+    def session(self):
+        """Opens a session on NEO4J_DATABASE (or the server default when unset)."""
+        return self.driver.session(database=settings.NEO4J_DATABASE)
 
     async def close(self):
         if self.driver is not None:
@@ -151,41 +158,42 @@ def _sanitize_metadata_for_neo4j(metadata: dict[str, Any]) -> dict[str, Any]:
     return sanitized
 
 
-def _normalize_relationship_type(rel: Any) -> str:
-    raw_type = getattr(rel, "type", None)
-    if callable(raw_type):
-        raw_type = raw_type()
-    if not raw_type:
-        raw_type = str(rel)
-
-    rel_type = str(raw_type).upper()
-    mapping = {
-        "USES_MODEL": "uses_model",
-        "USES_DATASET": "uses_dataset",
-        "WRITTEN_BY": "written_by",
-        "CITES": "cites",
-    }
-    return mapping.get(rel_type, rel_type.lower() if rel_type else "connected_to")
+def _normalize_relationship_type(rel_type: str | None) -> str:
+    """Maps a Neo4j relationship type (e.g. 'USES_MODEL') to the frontend edge type."""
+    return str(rel_type).lower() if rel_type else "connected_to"
 
 
 async def check_if_paper_exists(paper_id: str) -> bool:
     """
     Queries Neo4j to see if a Paper node with this ID is already indexed.
+    A paper whose entity extraction failed (entitiesExtracted = false) is not
+    considered indexed, so the next search retries the extraction. Papers stored
+    before this flag existed count as indexed.
     """
     if db.driver is None:
         return False
 
-    query = "MATCH (p:Paper {id: $paper_id}) RETURN p.id LIMIT 1"
+    query = """
+    MATCH (p:Paper {id: $paper_id})
+    WHERE coalesce(p.entitiesExtracted, true)
+    RETURN p.id LIMIT 1
+    """
 
-    async with db.driver.session() as session:
+    async with db.session() as session:
         result = await session.run(query, paper_id=paper_id)
         record = await result.single()
         return record is not None
 
 
-async def save_graph_to_db(paper_id: str, entities: dict[str, Any], paper_metadata: Optional[dict[str, Any]] = None):
+async def save_graph_to_db(
+    paper_id: str,
+    entities: dict[str, Any],
+    paper_metadata: Optional[dict[str, Any]] = None,
+    entities_extracted: bool | None = None,
+):
     """
     Takes the extracted paper graph and writes it into Neo4j using MERGE to avoid duplicates.
+    `entities_extracted` records whether extraction succeeded; None leaves the flag unchanged.
     """
     if db.driver is None:
         print("Database not connected!")
@@ -195,6 +203,8 @@ async def save_graph_to_db(paper_id: str, entities: dict[str, Any], paper_metada
         paper_metadata = {}
 
     db_ready_metadata = _sanitize_metadata_for_neo4j(paper_metadata)
+    if entities_extracted is not None:
+        db_ready_metadata["entitiesExtracted"] = entities_extracted
 
     models_data = []
     for model in entities.get("models", []):
@@ -282,7 +292,7 @@ async def save_graph_to_db(paper_id: str, entities: dict[str, Any], paper_metada
                 authors=authors_data,
             )
 
-    async with db.driver.session() as session:
+    async with db.session() as session:
         await session.execute_write(_insert_graph_tx)
 
 
@@ -291,10 +301,12 @@ async def get_graph_for_papers(paper_ids: list[str]) -> dict:
         logger.warning("Neo4j driver not initialized")
         return {"nodes": [], "edges": []}
 
+    # Return type(r) rather than r: result.data() turns relationships into
+    # (start, type, end) tuples, which lose the relationship type attribute.
     query = """
     MATCH (p:Paper) WHERE p.id IN $paper_ids
     OPTIONAL MATCH (p)-[r]->(target)
-    RETURN p, r, target
+    RETURN p, type(r) AS rel_type, target
     """
 
     nodes = {}
@@ -304,7 +316,7 @@ async def get_graph_for_papers(paper_ids: list[str]) -> dict:
     try:
         print(f"Fetching graph for {len(paper_ids)} papers")
 
-        async with db.driver.session() as session:
+        async with db.session() as session:
             result = await session.run(query, paper_ids=paper_ids)
             records = await result.data()
 
@@ -329,7 +341,7 @@ async def get_graph_for_papers(paper_ids: list[str]) -> dict:
                     }
 
                 target_node = record.get("target")
-                rel = record.get("r")
+                rel = record.get("rel_type")
 
                 if target_node and rel:
                     t_id = target_node["id"]

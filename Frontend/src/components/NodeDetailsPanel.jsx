@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { NODE_CONFIG } from './Legend';
-import { computeMetrics, getSimilarPapers } from '../services/api';
+import { NODE_CONFIG } from './graphConfig';
+import { computeMetrics, formatMetric, getSimilarPapers, METRIC_HELP } from '../utils/graph';
 
 const CURRENT_YEAR = new Date().getFullYear();
 void CURRENT_YEAR;
@@ -55,10 +55,10 @@ export function NodeHoverPreview({ hoverInfo }) {
         {node.type === 'paper' && (
           <>
             <span style={{ fontSize: 11, color: 'var(--accent-blue)', fontFamily: 'var(--font-mono)' }}>
-              {(m.citationCount || 0).toLocaleString()} cites
+              {metrics.hasCitationData ? `${m.citationCount.toLocaleString()} cites` : 'citations n/a'}
             </span>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              Impact: {metrics.impactScore.toLocaleString()}
+              Impact: {formatMetric(metrics.impactScore, metrics.hasCitationData)}
             </span>
           </>
         )}
@@ -90,6 +90,11 @@ export default function NodeDetailsPanel({ node, neighborIds, graphData, onClose
   const metrics = computeMetrics(node);
   const isBookmarked = bookmarks?.has(node.id);
   const similarPapers = node.type === 'paper' ? getSimilarPapers(node.id, graphData) : [];
+  // Bars are relative to the best paper in the current graph (at least 1 to avoid dividing by zero).
+  const graphMax = graphData.nodes
+    .filter((n) => n.type === 'paper')
+    .map((n) => computeMetrics(n))
+    .reduce((acc, x) => ({ impact: Math.max(acc.impact, x.impactScore), density: Math.max(acc.density, x.citationDensity) }), { impact: 1, density: 1 });
 
   const neighbors = [...(neighborIds || [])]
     .map((id) => graphData.nodes.find((n) => n.id === id))
@@ -190,15 +195,15 @@ export default function NodeDetailsPanel({ node, neighborIds, graphData, onClose
 
       {node.type === 'paper' && (
         <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', gap: 10, flexShrink: 0 }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1 }} title={metrics.hasCitationData ? METRIC_HELP.impact : METRIC_HELP.missing}>
             <span style={{ fontSize: 14, fontWeight: 700, fontFamily: 'var(--font-mono)', color: cfg.color }}>
-              {metrics.impactScore >= 1000 ? `${(metrics.impactScore / 1000).toFixed(0)}k` : metrics.impactScore}
+              {formatMetric(metrics.impactScore, metrics.hasCitationData)}
             </span>
             <span style={{ fontSize: 9, fontWeight: 600, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>Impact</span>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1 }} title={metrics.hasCitationData ? METRIC_HELP.density : METRIC_HELP.missing}>
             <span style={{ fontSize: 14, fontWeight: 700, fontFamily: 'var(--font-mono)', color: 'var(--accent-amber)' }}>
-              {metrics.citationDensity >= 1000 ? `${(metrics.citationDensity / 1000).toFixed(1)}k` : metrics.citationDensity}
+              {formatMetric(metrics.citationDensity, metrics.hasCitationData)}
             </span>
             <span style={{ fontSize: 9, fontWeight: 600, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>Cites/yr</span>
           </div>
@@ -222,6 +227,17 @@ export default function NodeDetailsPanel({ node, neighborIds, graphData, onClose
                     style={{ fontSize: 10, color: 'var(--accent-blue)', textDecoration: 'none' }}
                   >
                     Paper ↗
+                  </a>
+                )}
+                {m.semanticScholarUrl && (
+                  <a
+                    href={m.semanticScholarUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    title="Citation data source"
+                    style={{ fontSize: 10, color: 'var(--accent-blue)', textDecoration: 'none' }}
+                  >
+                    Semantic Scholar ↗
                   </a>
                 )}
                 {m.githubUrl && (
@@ -294,20 +310,33 @@ export default function NodeDetailsPanel({ node, neighborIds, graphData, onClose
             {node.type === 'paper' && (
               <div>
                 <div className="section-label">Impact</div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {[
-                    { label: 'Citation Impact', val: metrics.impactScore, max: 200000, color: cfg.color },
-                    { label: 'Annual Density', val: metrics.citationDensity, max: 15000, color: 'var(--accent-amber)' },
-                  ].map(({ label, val, max, color }) => (
-                    <div key={label}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3 }}>
-                        <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{label}</span>
-                        <span style={{ fontSize: 10, color, fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{val.toLocaleString()}</span>
-                      </div>
-                      <ImpactBar value={val} max={max} color={color} />
+                {metrics.hasCitationData ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                      <strong style={{ color: 'var(--text-primary)' }}>{m.citationCount.toLocaleString()}</strong> citations
+                      {Number.isFinite(m.influentialCitationCount) && <> · <strong style={{ color: 'var(--text-primary)' }}>{m.influentialCitationCount.toLocaleString()}</strong> influential</>}
+                      {' '}· published {metrics.age} year{metrics.age !== 1 ? 's' : ''} ago
                     </div>
-                  ))}
-                </div>
+                    {[
+                      { label: 'Impact score', help: METRIC_HELP.impact, val: metrics.impactScore, max: graphMax.impact, color: cfg.color },
+                      { label: 'Citations per year', help: METRIC_HELP.density, val: metrics.citationDensity, max: graphMax.density, color: 'var(--accent-amber)' },
+                    ].map(({ label, help, val, max, color }) => (
+                      <div key={label} title={help}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3 }}>
+                          <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{label}</span>
+                          <span style={{ fontSize: 10, color, fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{val.toLocaleString()}</span>
+                        </div>
+                        <ImpactBar value={val} max={max} color={color} />
+                      </div>
+                    ))}
+                    <p style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.55, margin: 0 }}>
+                      Impact = citations + 2 × influential citations. Bars compare this paper with the highest value
+                      among papers in the current graph. Citation data: Semantic Scholar.
+                    </p>
+                  </div>
+                ) : (
+                  <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.55, margin: 0 }}>{METRIC_HELP.missing}</p>
+                )}
               </div>
             )}
           </div>

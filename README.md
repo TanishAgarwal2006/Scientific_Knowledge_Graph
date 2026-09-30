@@ -38,7 +38,7 @@ flowchart LR
     NEO4J[(Neo4j)]
 
     U --> FE
-    FE -->|POST /search| API
+    FE -->|POST /search/jobs + poll GET /search/jobs/:id| API
 
     API --> ARXIV
     API --> AR5IV
@@ -56,20 +56,30 @@ flowchart LR
 | Path | Purpose |
 |---|---|
 | `Backend/main.py` | FastAPI app bootstrap, lifespan, CORS, router wiring |
-| `Backend/api/routes.py` | API endpoints and top-level orchestration for search pipeline |
+| `Backend/api/routes.py` | API endpoints (thin HTTP layer) |
+| `Backend/services/search.py` | Search pipeline shared by `/search/` and search jobs, with progress callbacks |
+| `Backend/services/semantic_scholar.py` | Citation counts, fields of study, TL;DRs and venues from Semantic Scholar (batch lookup by arXiv ID) |
+| `Backend/services/search_jobs.py` | In-memory background search jobs (stage, progress, result/error) |
 | `Backend/core/config.py` | Environment-driven runtime settings |
 | `Backend/core/database.py` | Neo4j connect/read/write, graph shaping, metadata sanitization |
 | `Backend/services/arxiv.py` | arXiv query + paper parsing + GitHub link extraction |
 | `Backend/services/html_parser.py` | ar5iv HTML fetch + plain text extraction |
 | `Backend/services/cloud_llm.py` | Query translation + entity extraction via Google GenAI |
 | `Backend/services/process_paper.py` | Per-paper processing pipeline with timeouts |
-| `Backend/services/vision_llm.py` | Optional GLM-OCR PDF parsing utility |
-| `Backend/worker/*` | Async queue + background worker infrastructure |
+| `Backend/worker/*` | Async queue + background worker (reuses `process_single_paper`) |
+| `Backend/tests/` | Offline API/graph regression tests (external services faked) |
 | `Frontend/src/pages/Landing.jsx` | Product/feature landing page |
 | `Frontend/src/pages/ResearchGraph.jsx` | Main graph explorer page (active implementation) |
 | `Frontend/src/components/*` | Graph rendering, filters, legend, sort controls, details panel, navbar |
-| `Frontend/src/services/api.js` | Frontend API client, normalization, metrics, export helpers |
-| `Frontend/src/components/ResearchGraph.jsx` | Legacy monolithic graph implementation (not used by active routes) |
+| `Frontend/src/components/graphConfig.js` | Node/edge visual encoding shared by graph, legend and panels |
+| `Frontend/src/services/api.js` | Backend API client (`searchGraph`), response normalization, error messages |
+| `Frontend/src/utils/graph.js` | Graph metrics, similar papers, subgraph traversal, CSV export |
+| `Frontend/src/data/demoGraph.js` | Demo graph shown before the first search |
+| `Frontend/src/hooks/useGraphSearch.js` | Starts/polls/cancels/resumes background searches for the graph page |
+| `Frontend/src/components/SearchProgress.jsx` | Live search progress card (stages, paper count, elapsed time, cancel) |
+| `Frontend/src/utils/graphView.js` | Filters, Top-K, sorting and the node limit (keeps every paper, then shares slots fairly) |
+| `Frontend/src/utils/searchProgress.js` | Maps a job snapshot to progress percentage, headline and step states |
+| `docs/adr/0001-async-search-jobs.md` | Design decision record for background search jobs |
 
 ---
 
@@ -126,9 +136,9 @@ flowchart TD
 
 - `main.py` connects Neo4j on startup (`db.connect()`)
 - Creates background worker tasks (`CONCURRENCY_LIMIT = 3`)
-- Registers CORS for frontend dev origins (`localhost:5173`)
+- Registers CORS for `CORS_ORIGINS` (default: Vite dev server on `localhost:5173` / `127.0.0.1:5173`)
 - Registers API router
-- On shutdown: cancels workers and closes DB
+- On shutdown: cancels queue workers and running search jobs, then closes DB
 
 ### 4.3 Backend modules and responsibilities
 
@@ -141,9 +151,8 @@ flowchart TD
 | `services/cloud_llm.py` | LLM prompt-based arXiv query generation + JSON-schema entity extraction | Uses Google GenAI SDK |
 | `services/html_parser.py` | Downloads and strips ar5iv HTML into plain text for extraction | Used in paper processing |
 | `services/process_paper.py` | End-to-end single paper ingest with timeout wrappers and DB caching logic | Uses parser, LLM, DB |
-| `services/vision_llm.py` | Alternate OCR/markdown extraction path via GLM-OCR | Optional utility path |
 | `worker/queue.py` | Shared asyncio queue | Used by test worker route/process |
-| `worker/processor.py` | Continuous queue consumer for background processing | Uses parser, LLM, DB |
+| `worker/processor.py` | Continuous queue consumer for background processing | Calls `process_single_paper` |
 
 ### 4.4 Search pipeline sequence
 
@@ -158,7 +167,7 @@ sequenceDiagram
     participant X as LLM Entity Extractor
     participant DB as Neo4j
 
-    UI->>API: POST /search/?query=...
+    UI->>API: POST /search/jobs?query=... (202 + job_id), then poll GET /search/jobs/{job_id}
     API->>Q: generate_arxiv_query(user_query)
     Q-->>API: arxiv_boolean_query
     API->>AX: search_papers(arxiv_query)
@@ -190,15 +199,20 @@ sequenceDiagram
 | Method | Path | Used by frontend? | Purpose | Response shape |
 |---|---|---|---|---|
 | `GET` | `/` | No | Health/info message | `{ "message": ... }` |
-| `POST` | `/search/` | **Yes** | Main query → arXiv → extraction → Neo4j graph flow | `{ search_query, results_found, graph: { nodes, edges } }` |
+| `POST` | `/search/jobs?query=` | **Yes** | Start a background search (reuses an active job for the same query); `429` + `Retry-After` when `SEARCH_MAX_ACTIVE_JOBS` are running | `202` + job snapshot |
+| `GET` | `/search/jobs/{job_id}` | **Yes** (polled every 1.5 s) | Job stage/progress, then `result` or `error`; `404` once unknown/expired | job snapshot |
+| `POST` | `/search/?query=` | No (scripts) | Same pipeline, synchronous; can take minutes | `{ search_query, results_found, graph: { nodes, edges } }` |
 | `POST` | `/test-translate/` | No (dev/test) | Test query translation only | `{ user_input, arxiv_query }` |
 | `POST` | `/test-queue/{paper_id}` | No (dev/test) | Push paper id to background queue | `{ message }` |
 
 ### Frontend→Backend contract notes
 
-- Frontend calls: `POST {VITE_API_BASE_URL}/search/?query=...`
-- Frontend currently may append `year_from`, `year_to`, `sort_by`, `order` query params in API helper; backend route only explicitly uses `query`.
-- Backend response is normalized on frontend to ensure robust node/edge typing.
+- Frontend calls `POST {VITE_API_BASE_URL}/search/jobs?query=...` (no request body), then polls `GET /search/jobs/{job_id}` until `status` is `succeeded` or `failed`. Full contract: `docs/adr/0001-async-search-jobs.md`.
+- Job snapshot: `{ job_id, query, status: queued|running|succeeded|failed, stage: queued|translating|searching|processing|building_graph|done, arxiv_query, progress: { processed, total }, created_at, updated_at, result?, error? }`. `result` has the same shape as the synchronous `/search/` response.
+- `query` must contain non-whitespace text (max 500 chars), otherwise `422`.
+- Upstream failures: `/search/` returns `{ "detail": "..." }` with `502` (Gemini translation or arXiv failed) or `503` (arXiv rate limit); a job reports the same as `error: { status_code, detail }`. The frontend shows `detail` to the user with a Retry button.
+- A search that finds no papers succeeds with an empty graph.
+- Edge `type` values come from Neo4j relationship types (`USES_MODEL` → `uses_model`, etc.). The backend response is normalized on the frontend to ensure robust node/edge typing.
 
 ---
 
@@ -240,7 +254,8 @@ flowchart TD
 2. `pages/ResearchGraph.jsx` manages:
    - raw graph data
    - filters/sort/top-k/bookmarks
-   - API search states (loading/error)
+   - background search via `hooks/useGraphSearch.js` (progress, cancel, resume after reload, errors)
+   - panel visibility, keyboard shortcuts, demo/result banners
 3. `components/Graph.jsx` renders D3 force-directed graph
 4. Sidebars control visibility/filter/ranking/export
 5. Details panel and hover preview surface metadata and derived metrics
@@ -253,10 +268,15 @@ flowchart TD
 
 | Feature | Behavior |
 |---|---|
-| Backend search bar | Sends query to backend `/search/` |
-| Demo fallback data | Loads rich in-app dummy graph when backend unavailable/empty |
+| Backend search bar | Starts a background search job (`/search/jobs`) and polls it; `/` focuses the search box |
+| Search progress | Card with stages (understanding query → searching arXiv → reading papers n/N → building graph), progress bar, elapsed time and Cancel. Cancel only stops waiting; the server finishes and caches the papers |
+| Resume after reload | The running job id is kept in `sessionStorage`, so reloading the page resumes polling instead of starting a duplicate search |
+| Demo data | Demo graph shown until the first successful search, with a banner and one-click example searches; failed/empty searches keep the current graph |
+| Result summary | "Results for “query” · N papers" banner (hover shows the arXiv query) with a Back-to-demo button |
 | Graph normalization | Sanitizes/normalizes incoming nodes/edges before rendering |
-| Timeout handling | Shows user-facing timeout/backend-unavailable errors |
+| Error handling | Dismissible banner with the backend `detail` (e.g. arXiv rate limit), backend-unavailable and timeout messages, plus Retry |
+| Layout & accessibility | Filters and Insights panels can be collapsed (closed by default below 1100 px, choice remembered); legend collapses (closed by default on phones); filter toggles are keyboard-operable switches; Escape closes the details panel; reduced-motion respected |
+| Year range | New results widen the year filter so papers outside the default range stay visible |
 
 ### 7.2 Filtering features (SidebarFilters)
 
@@ -370,9 +390,7 @@ flowchart TD
 
 ## 9.2 Backend dependencies (full pinned list)
 
-The backend has a full pinned lock-style dependency list in:
-
-- `Backend/requirements.txt`
+Pinned backend dependencies are in the repository-root `requirements.txt`.
 
 Primary runtime libraries used directly in code paths include:
 
@@ -383,7 +401,6 @@ Primary runtime libraries used directly in code paths include:
 - `beautifulsoup4`, `lxml`
 - `pydantic`
 - `google-genai` (Google GenAI client)
-- `glmocr` (optional PDF/OCR route)
 
 ## 9.3 External services/APIs integrated
 
@@ -400,12 +417,22 @@ Primary runtime libraries used directly in code paths include:
 
 ### Backend environment variables (`Backend/.env`)
 
+Copy `Backend/.env.example` to `Backend/.env` and fill in the values. The API starts without `GEMINI_API_KEY` or Neo4j, but searches then fail with a `502`, and nothing is stored in or read from the graph database.
+
 | Variable | Required | Description |
 |---|---|---|
 | `NEO4J_URI` | Yes | Neo4j connection URI |
-| `NEO4J_USER` | Optional | Defaults to `neo4j` |
+| `NEO4J_USERNAME` (or `NEO4J_USER`) | Optional | Defaults to `neo4j`. Newer Aura instances use the instance ID; Aura's downloaded credentials file can be pasted into `.env` as-is |
+| `NEO4J_DATABASE` | Optional | Database name; defaults to the user's home database |
 | `NEO4J_PASSWORD` | Yes | Neo4j password |
 | `GEMINI_API_KEY` | Yes | API key for GenAI calls |
+| `GEMINI_QUERY_MODEL` | Optional | Query-translation model (default `gemini-3.1-flash-lite-preview`) |
+| `GEMINI_EXTRACTION_MODEL` | Optional | Entity-extraction model (default `gemini-3.1-flash-lite-preview`). `gemma-4-26b-a4b-it` is slightly more precise, but its free tier allows ~16k input tokens/minute (1–2 papers/minute) |
+| `PAPER_EXTRACTION_MAX_CHARS` | Optional | Max paper text sent for extraction (default `24000` ≈ 6k tokens); the reference list is dropped first |
+| `CORS_ORIGINS` | Optional | Comma-separated allowed frontend origins (default `http://localhost:5173,http://127.0.0.1:5173`) |
+| `SEMANTIC_SCHOLAR_API_KEY` | Optional | Raises Semantic Scholar rate limits for citation data; works without it (anonymous access is shared and sometimes throttled) |
+| `SEARCH_MAX_ACTIVE_JOBS` | Optional | Background searches allowed to run at once (default `3`) |
+| `SEARCH_JOB_TTL_SECONDS` | Optional | How long finished jobs stay pollable (default `3600`) |
 | `PAPER_PROCESS_CONCURRENCY` | Optional | Concurrent paper processing limit |
 | `PAPER_HTML_TIMEOUT_SECONDS` | Optional | ar5iv fetch timeout |
 | `PAPER_EXTRACTION_TIMEOUT_SECONDS` | Optional | LLM extraction timeout |
@@ -415,7 +442,7 @@ Primary runtime libraries used directly in code paths include:
 
 | Variable | Required | Description |
 |---|---|---|
-| `VITE_API_BASE_URL` | Optional | Backend base URL (default `http://127.0.0.1:8000`) |
+| `VITE_API_BASE_URL` | Optional | Backend base URL (default `http://127.0.0.1:8000`); see `Frontend/.env.example` |
 
 ---
 
@@ -430,10 +457,11 @@ git clone https://github.com/Group18SWE/Scientific_Literature_Knowledge_Graph.gi
 ### Backend
 
 ```bash
+cd Backend
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cd Backend
+
 uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 ### Note-
@@ -450,14 +478,34 @@ npm run dev
 
 Frontend default dev URL is typically `http://localhost:5173`.
 
+### Checks
+
+```bash
+# Backend tests (no API keys, network, or Neo4j needed)
+cd Backend
+python -m unittest
+
+# Frontend unit tests (Node's built-in test runner), lint, production build
+# (Node 20.19+ / 22.12+ for Vite 8)
+cd Frontend
+npm test
+npm run lint
+npm run build
+```
+
 ---
 
 ## 12) Implementation Notes and Current-State Caveats
 
-- `Frontend/src/components/ResearchGraph.jsx` is a **legacy monolithic graph component**; active route uses `Frontend/src/pages/ResearchGraph.jsx` + modular components.
 - Backend includes queue/worker test endpoints (`/test-queue`, `/test-translate`) in addition to main `/search` path.
 - `Backend/services/core_records.json` is a large sample/raw records artifact and not the active API response contract.
-- `Backend/services/vision_llm.py` and `Backend/config.yaml` support an OCR/PDF path that is currently secondary to ar5iv HTML extraction.
+- `Backend/config.yaml` is GLM-OCR pipeline config left over from an OCR/PDF path; no code in the repository reads it (ar5iv HTML extraction is the only active path).
+- `Frontend/src/components/DummyData.txt` is a reference dump of the richer Semantic Scholar-style demo schema; it is not imported by the app.
+- Citation data: arXiv has no citation counts, so after each arXiv search the papers are looked up in one Semantic Scholar batch request (retried on rate limits). This fills `citationCount`, `influentialCitationCount`, `fieldsOfStudy`, `tldr` and the published venue, which are also stored on the Paper nodes. If Semantic Scholar is unavailable, the search still succeeds and the UI shows "—" for citation metrics.
+- Metrics: **Impact** = citations + 2 × influential citations; **Cites/yr** = citations ÷ years since publication. The details panel compares them with the highest value among papers in the current graph.
+- Node limit ("Max nodes"): every paper that passes the filters is kept first; remaining slots go to entities shared by several papers, then to each paper's entities in turn. A banner says how many nodes are hidden, with a "Show all" button (Max nodes → All).
+- Entity extraction: the paper text (minus its reference list, trimmed to `PAPER_EXTRACTION_MAX_CHARS`) is sent to the extraction model. Transient GenAI errors (5xx, 429) are retried, honouring the API's `retryDelay`. If extraction still fails, the paper is saved with `entitiesExtracted = false` and is re-extracted on the next search that returns it.
+- Search jobs are kept in memory: they are lost when the backend restarts and are not shared between several uvicorn worker processes, so run a single worker (the default). See `docs/adr/0001-async-search-jobs.md`.
 
 ---
 
@@ -467,7 +515,7 @@ Frontend default dev URL is typically `http://localhost:5173`.
 flowchart LR
     FEQ[Frontend query input]
     FEAPI[Frontend API helper]
-    BESRCH[/POST /search/]
+    BESRCH[/POST /search/jobs + GET /search/jobs/:id/]
     PROC[process_single_paper + services]
     DB[(Neo4j)]
     FERENDER[D3 Graph Render + Filters + Panels]

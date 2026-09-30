@@ -1,4 +1,4 @@
-import { computeMetrics } from '../services/api';
+import { computeMetrics } from '../utils/graph';
 
 const SORT_OPTIONS = [
   { value: 'citations',    label: 'Citations',    icon: '◈' },
@@ -39,15 +39,16 @@ export default function SortingControls({
   const datasets = graphData.nodes.filter((n) => n.type === 'dataset');
   const authors  = graphData.nodes.filter((n) => n.type === 'author');
 
-  const topCited  = papers.slice().sort((a, b) => (b.metadata?.citationCount || 0) - (a.metadata?.citationCount || 0))[0];
-  const topInflu  = papers.slice().sort((a, b) => (b.metadata?.influentialCitationCount || 0) - (a.metadata?.influentialCitationCount || 0))[0];
+  // Only papers with known citation counts can be ranked by citations/impact.
+  const citedPapers = papers.filter((p) => computeMetrics(p).hasCitationData);
+  const topCited  = citedPapers.slice().sort((a, b) => b.metadata.citationCount - a.metadata.citationCount)[0];
 
   const totalCitations = papers.reduce((s, p) => s + (p.metadata?.citationCount || 0), 0);
   const avgCitations   = papers.length ? Math.round(totalCitations / papers.length) : 0;
 
   const openAccessCount = papers.filter((p) => p.metadata?.isOpenAccess).length;
 
-  const topImpact = papers.slice().sort((a, b) => {
+  const topImpact = citedPapers.slice().sort((a, b) => {
     const { impactScore: ia } = computeMetrics(a);
     const { impactScore: ib } = computeMetrics(b);
     return ib - ia;
@@ -118,7 +119,7 @@ export default function SortingControls({
       <div>
         <div className="section-label">Max Nodes</div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-          {[25, 50, 100, 200].map((v) => {
+          {[25, 50, 100, 200, Infinity].map((v) => {
             const active = (filters.maxNodes || 100) === v;
             return (
               <button key={v} onClick={() => set('maxNodes', v)}
@@ -131,7 +132,7 @@ export default function SortingControls({
                   transition: 'all 0.12s',
                   fontFamily: 'var(--font-sans)',
                 }}
-              >{v}</button>
+              >{v === Infinity ? 'All' : v}</button>
             );
           })}
         </div>
@@ -224,6 +225,12 @@ export default function SortingControls({
         <div>
           <div className="section-label">Insights</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {papers.length > 0 && citedPapers.length === 0 && (
+              <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                No citation data for these papers yet, so citation insights are unavailable.
+              </div>
+            )}
+
             {topCited && (
               <div style={{
                 background: 'var(--bg-elevated)', border: '1px solid var(--border-default)',

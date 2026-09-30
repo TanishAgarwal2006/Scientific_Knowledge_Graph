@@ -1,10 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware  # <-- Import this
+from fastapi.middleware.cors import CORSMiddleware
+from core.config import settings
 from core.database import db
 from worker.processor import background_worker
 from api.routes import router
+from services.search_jobs import search_jobs
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -20,20 +22,17 @@ async def lifespan(app: FastAPI):
     print("🛑 Shutting down application...")
     for task in worker_tasks:
         task.cancel()
+    await asyncio.gather(*worker_tasks, return_exceptions=True)
+    await search_jobs.shutdown()
     await db.close()
 
 app = FastAPI(lifespan=lifespan)
 
 # --- CORS CONFIGURATION ---
-# Add the origins your React app uses (Vite uses 5173 by default)
-origins = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]
-
+# Frontend origins come from CORS_ORIGINS (defaults to the Vite dev server on 5173)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
+    allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],  # Allows GET, POST, OPTIONS, etc.
     allow_headers=["*"],  # Allows headers like Content-Type or Authorization

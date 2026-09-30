@@ -1,44 +1,7 @@
 import { useEffect, useRef, useCallback } from 'react';
 import * as d3 from 'd3';
-import { NODE_CONFIG, EDGE_CONFIG } from './Legend';
-import { computeMetrics } from '../services/api';
-
-function buildAdjacency(edges) {
-  const adj = new Map();
-  edges.forEach((e) => {
-    const src = typeof e.source === 'object' ? e.source.id : e.source;
-    const tgt = typeof e.target === 'object' ? e.target.id : e.target;
-    if (!adj.has(src)) adj.set(src, []);
-    if (!adj.has(tgt)) adj.set(tgt, []);
-    adj.get(src).push({ neighborId: tgt, edgeId: e.id });
-    adj.get(tgt).push({ neighborId: src, edgeId: e.id });
-  });
-  return adj;
-}
-
-export function getSubgraph(startId, edges) {
-  const adj = buildAdjacency(edges);
-  const visitedNodes = new Set([startId]);
-  const visitedEdges = new Set();
-  const queue = [startId];
-
-  while (queue.length > 0) {
-    const current = queue.shift();
-    const neighbors = adj.get(current) || [];
-    neighbors.forEach(({ neighborId, edgeId }) => {
-      visitedEdges.add(edgeId);
-      if (!visitedNodes.has(neighborId)) {
-        visitedNodes.add(neighborId);
-        queue.push(neighborId);
-      }
-    });
-  }
-
-  return {
-    neighborIds: new Set([...visitedNodes].filter((id) => id !== startId)),
-    edgeIds: visitedEdges,
-  };
-}
+import { NODE_CONFIG, EDGE_CONFIG } from './graphConfig';
+import { computeMetrics, getSubgraph } from '../utils/graph';
 
 function computeNodeRadius(node, degreeMap) {
   const cfg = NODE_CONFIG[node.type] || NODE_CONFIG.paper;

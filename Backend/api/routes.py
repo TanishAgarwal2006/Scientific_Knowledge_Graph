@@ -1,60 +1,24 @@
-import asyncio
+from typing import Annotated
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Path, Query, status
 
-from core.config import settings
-from core.database import get_graph_for_papers
-from services.arxiv import search_papers
-from services.cloud_llm import generate_arxiv_query
-from services.process_paper import process_single_paper
+from services.search import SearchFailed, run_search, translate_query
+from services.search_jobs import TooManyActiveJobs, search_jobs
 from worker.queue import paper_queue
 
 # Create a router we will plug into our main app
 router = APIRouter()
 
+# Query string parameter shared by the search endpoints; must contain non-whitespace text.
+UserQuery = Annotated[str, Query(min_length=1, max_length=500, pattern=r"\S")]
+JobId = Annotated[str, Path(min_length=1, max_length=64)]
 
-async def process_papers_with_limit(papers: list[dict]) -> list:
-    semaphore = asyncio.Semaphore(max(settings.PAPER_PROCESS_CONCURRENCY, 1))
-
-    async def _process(paper: dict):
-        async with semaphore:
-            return await process_single_paper(paper)
-
-    tasks = [_process(paper) for paper in papers]
-    return await asyncio.gather(*tasks, return_exceptions=True)
+# Seconds a client should wait before retrying when too many searches are running.
+JOBS_RETRY_AFTER_SECONDS = 15
 
 
-def merge_search_metadata(graph_data: dict, papers: list[dict]) -> dict:
-    nodes = list(graph_data.get("nodes", []))
-    edges = list(graph_data.get("edges", []))
-    nodes_by_id = {node.get("id"): node for node in nodes}
-
-    for paper in papers:
-        paper_id = paper["id"]
-        existing_node = nodes_by_id.get(paper_id)
-        paper_metadata = {**paper}
-        paper_metadata.pop("id", None)
-        paper_metadata.pop("label", None)
-
-        if existing_node:
-            existing_node["type"] = existing_node.get("type", "paper")
-            existing_node["label"] = existing_node.get("label") or paper.get("title") or paper_id
-            existing_node["metadata"] = {
-                **(existing_node.get("metadata") or {}),
-                **paper_metadata,
-            }
-            continue
-
-        new_node = {
-            "id": paper_id,
-            "type": "paper",
-            "label": paper.get("title") or paper_id,
-            "metadata": paper_metadata,
-        }
-        nodes.append(new_node)
-        nodes_by_id[paper_id] = new_node
-
-    return {"nodes": nodes, "edges": edges}
+def _http_error(exc: SearchFailed) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.detail)
 
 
 @router.get("/")
@@ -72,11 +36,14 @@ async def add_to_queue(paper_id: str):
 
 
 @router.post("/test-translate/")
-async def test_translation(query: str):
+async def test_translation(query: UserQuery):
     """
     A temporary endpoint to test our Gemini query translator.
     """
-    arxiv_string = await generate_arxiv_query(query)
+    try:
+        arxiv_string = await translate_query(query)
+    except SearchFailed as exc:
+        raise _http_error(exc) from exc
     return {
         "user_input": query,
         "arxiv_query": arxiv_string,
@@ -84,34 +51,38 @@ async def test_translation(query: str):
 
 
 @router.post("/search/")
-async def search_and_graph_papers(query: str):
+async def search_and_graph_papers(query: UserQuery):
     """
-    1. Translates user query
-    2. Searches arXiv
-    3. Concurrently processes unindexed papers via Gemma
-    4. Queries Neo4j for the final graph
-    5. Returns exact Frontend JSON
+    Runs the whole search pipeline inside this request and returns the graph.
+    Cold searches can take minutes; the frontend uses /search/jobs instead.
     """
-    print(f"Translating user query: '{query}'")
-    arxiv_string = await generate_arxiv_query(query)
+    try:
+        return await run_search(query)
+    except SearchFailed as exc:
+        raise _http_error(exc) from exc
 
-    print(f"Fetching top papers for: {arxiv_string}")
-    papers = await search_papers(arxiv_string, max_results=10)
 
-    target_paper_ids = [p["id"] for p in papers]
+@router.post("/search/jobs", status_code=status.HTTP_202_ACCEPTED)
+async def create_search_job(query: UserQuery):
+    """
+    Starts the search pipeline in the background and returns a job to poll.
+    An active job for the same query is reused instead of starting a duplicate.
+    """
+    try:
+        job = search_jobs.submit(query)
+    except TooManyActiveJobs as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many searches are running. Try again shortly.",
+            headers={"Retry-After": str(JOBS_RETRY_AFTER_SECONDS)},
+        ) from exc
+    return job.snapshot()
 
-    print(f"Starting paper processing with concurrency={settings.PAPER_PROCESS_CONCURRENCY}...")
-    task_results = await process_papers_with_limit(papers)
-    for paper, result in zip(papers, task_results):
-        if isinstance(result, Exception):
-            print(f"Paper processing failed for {paper['id']}: {result}")
 
-    print("All papers processed. Fetching final graph from Neo4j...")
-    graph_data = await get_graph_for_papers(target_paper_ids)
-    graph_data = merge_search_metadata(graph_data, papers)
-
-    return {
-        "search_query": arxiv_string,
-        "results_found": len(papers),
-        "graph": graph_data,
-    }
+@router.get("/search/jobs/{job_id}")
+async def get_search_job(job_id: JobId):
+    """Returns a search job's stage, progress and, once finished, its result or error."""
+    job = search_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Search job not found or expired.")
+    return job.snapshot()

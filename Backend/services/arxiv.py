@@ -1,9 +1,16 @@
-import os
 import re
 import asyncio
 import xml.etree.ElementTree as ET
 
 import httpx
+
+
+class ArxivSearchError(RuntimeError):
+    """Raised when arXiv cannot be queried; `rate_limited` marks HTTP 429 responses."""
+
+    def __init__(self, message: str, rate_limited: bool = False):
+        super().__init__(message)
+        self.rate_limited = rate_limited
 
 
 def _clean_text(value: str | None) -> str:
@@ -92,22 +99,22 @@ async def search_papers(arxiv_query: str, max_results: int = 3):
 
             if response.status_code == 429:
                 print("ArXiv rate limit hit. We are temporarily blocked.")
-                return []
+                raise ArxivSearchError("arXiv rate limit reached", rate_limited=True)
 
             response.raise_for_status()
 
     except httpx.RequestError as e:
         print(f"Network error while contacting arXiv: {e}")
-        return []
+        raise ArxivSearchError(f"Network error while contacting arXiv: {e}") from e
     except httpx.HTTPStatusError as e:
         print(f"Bad response from arXiv: {e}")
-        return []
+        raise ArxivSearchError(f"Bad response from arXiv: {e.response.status_code}") from e
 
     try:
         root = ET.fromstring(response.text)
     except ET.ParseError as e:
         print(f"Failed to parse XML: {e}")
-        return []
+        raise ArxivSearchError("Could not parse the arXiv response") from e
 
     ns = {"atom": "http://www.w3.org/2005/Atom"}
     papers = []
@@ -174,41 +181,3 @@ async def search_papers(arxiv_query: str, max_results: int = 3):
 
     return papers
 
-
-async def download_pdf(paper_id: str, save_dir: str = "temp") -> str:
-    """
-    Downloads the PDF of a paper given its arXiv ID to a local folder.
-    (Currently bypassed in favor of HTML extraction via ar5iv)
-    """
-    try:
-        os.makedirs(save_dir, exist_ok=True)
-    except Exception as e:
-        print(f"Failed to create directory: {e}")
-        return ""
-
-    pdf_url = f"https://arxiv.org/pdf/{paper_id}.pdf"
-    filepath = os.path.join(save_dir, f"{paper_id}.pdf")
-
-    print(f"Downloading PDF for {paper_id}...")
-
-    try:
-        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
-            response = await client.get(pdf_url)
-            response.raise_for_status()
-
-    except httpx.RequestError as e:
-        print(f"Network error while downloading PDF: {e}")
-        return ""
-    except httpx.HTTPStatusError as e:
-        print(f"Failed to download PDF (bad status): {e}")
-        return ""
-
-    try:
-        with open(filepath, "wb") as f:
-            f.write(response.content)
-    except Exception as e:
-        print(f"Failed to save PDF: {e}")
-        return ""
-
-    print(f"Downloaded to {filepath}")
-    return filepath

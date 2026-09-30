@@ -1,29 +1,31 @@
-export const NODE_CONFIG = {
-  paper:   { color: '#5b9df9', glow: '#3b82f6', radius: 16, label: 'Paper',   shape: 'circle'   },
-  model:   { color: '#f59e0b', glow: '#d97706', radius: 13, label: 'Model',   shape: 'triangle'  },
-  dataset: { color: '#10b981', glow: '#059669', radius: 13, label: 'Dataset', shape: 'diamond'   },
-  author:  { color: '#fb923c', glow: '#ea580c', radius: 11, label: 'Author',  shape: 'square'    },
-};
-
-export const EDGE_CONFIG = {
-  uses_model:   { color: '#f59e0b99', width: 1.5, label: 'Uses Model',   dashed: false },
-  uses_dataset: { color: '#10b98199', width: 1.5, label: 'Uses Dataset', dashed: true  },
-  cites:        { color: '#5b9df999', width: 1.2, label: 'Cites',        dashed: false },
-  written_by:   { color: '#fb923c99', width: 1.2, label: 'Written By',   dashed: true  },
-  connected_to: { color: '#6b728055', width: 1.0, label: 'Connected',    dashed: false },
-};
+import { useState } from 'react';
+import { NODE_CONFIG, EDGE_CONFIG } from './graphConfig';
 
 export default function Legend() {
+  // Collapsible so the legend does not hide nodes in the lower-left corner.
+  const [open, setOpen] = useState(() => typeof window === 'undefined' || window.innerWidth >= 700);
+
   return (
     <div style={{
       background: 'var(--bg-surface)',
       border: '1px solid var(--border-default)',
       borderRadius: 10,
-      padding: '12px 14px',
-      minWidth: 155,
+      padding: open ? '12px 14px' : '8px 12px',
+      minWidth: open ? 155 : 0,
       boxShadow: 'var(--shadow-md)',
     }}>
-      <div className="section-label">Legend</div>
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls="graph-legend-body"
+        onClick={() => setOpen((o) => !o)}
+        className="section-label"
+        style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', width: '100%', marginBottom: open ? undefined : 0 }}
+      >
+        Legend {open ? '▾' : '▸'}
+      </button>
+      {open && (
+      <div id="graph-legend-body">
       <div style={{ marginBottom: 10 }}>
         <div style={{ fontSize: 9, color: 'var(--text-muted)', letterSpacing: '0.1em', marginBottom: 6, textTransform: 'uppercase', fontWeight: 600 }}>
           Nodes
@@ -50,6 +52,8 @@ export default function Legend() {
           </div>
         ))}
       </div>
+      </div>
+      )}
     </div>
   );
 }
